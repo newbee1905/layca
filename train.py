@@ -53,6 +53,7 @@ def make_dataloaders(dataset_name: str, data_augm: bool, batch_size: int, worker
 
 	if data_augm:
 		train_tf = v2.Compose([
+			v2.ToImage(),
 			v2.RandomResizedCrop(img_size, scale=(0.8, 1.0)),
 			v2.RandomHorizontalFlip(),
 			v2.TrivialAugmentWide(),
@@ -61,11 +62,13 @@ def make_dataloaders(dataset_name: str, data_augm: bool, batch_size: int, worker
 		])
 	else:
 		train_tf = v2.Compose([
+			v2.ToImage(),
 			v2.ToDtype(torch.float32, scale=True),
 			v2.Normalize(mean, std),
 		])
 	
 	test_tf = v2.Compose([
+		v2.ToImage(),
 		v2.ToDtype(torch.float32, scale=True),
 		v2.Normalize(mean, std),
 	])
@@ -84,21 +87,27 @@ def make_dataloaders(dataset_name: str, data_augm: bool, batch_size: int, worker
 
 def train_and_evaluate(
 	model, device,
-	train_dl, val_dl, 
+	train_dl, val_dl,
 	criterion, optimizer, scheduler=None,
-	epochs=100, patience=10,
+	epochs=100, patience=float('inf'),
 	writer=None, checkpoint_path='best_model.pth',
 ):
 	history = {'train_loss': [], 'val_loss': [], 'val_acc': [], 'rotations': []}
-	best_acc = -np.inf
+	best_loss = np.inf
 	epochs_no_improve = 0
-	
-	# Initialize rotation monitor
+
 	rot_monitor = RotationMonitor(model)
 
-	for epoch in tqdm(range(epochs), total=epochs, desc=f"Training {type(model).__name__}"):
+	# Assign tqdm iterator to a variable to access set_postfix
+	progress_bar = tqdm(range(epochs), total=epochs, desc=f"Training {type(model).__name__}")
+
+	for epoch in progress_bar:
 		model.train()
 		running_train_loss = 0.0
+		if train_dl is None or len(train_dl.dataset) == 0:
+			print("Warning: Training dataloader is empty. Skipping training loop.")
+			continue
+
 		for inputs, labels in train_dl:
 			inputs, labels = inputs.to(device), labels.to(device)
 			optimizer.zero_grad()
@@ -111,9 +120,11 @@ def train_and_evaluate(
 		epoch_train_loss = running_train_loss / len(train_dl.dataset)
 
 		model.eval()
-		running_val_loss = 0.0
-		correct = 0
-		total = 0
+		running_val_loss, correct, total = 0.0, 0, 0
+		if val_dl is None or len(val_dl.dataset) == 0:
+			print("Warning: Validation dataloader is empty. Skipping validation loop.")
+			continue
+
 		with torch.no_grad():
 			for inputs, labels in val_dl:
 				inputs, labels = inputs.to(device), labels.to(device)
@@ -124,12 +135,10 @@ def train_and_evaluate(
 				total += labels.size(0)
 				correct += (predicted == labels).sum().item()
 
-		epoch_val_loss = running_val_loss / len(val_dl.dataset)
-		epoch_val_acc = correct / total
-
-		# Measure and log rotations
+		epoch_val_acc = correct / total if total > 0 else 0
+		epoch_val_loss = running_val_loss / len(val_dl.dataset) if total > 0 else 0
 		rotations = rot_monitor.measure(model)
-		
+
 		history['train_loss'].append(epoch_train_loss)
 		history['val_loss'].append(epoch_val_loss)
 		history['val_acc'].append(epoch_val_acc)
@@ -145,22 +154,30 @@ def train_and_evaluate(
 		if scheduler:
 			scheduler.step()
 
-		if epoch_val_acc > best_acc:
-			best_acc = epoch_val_acc
+		if epoch_val_loss < best_loss:
+			best_loss = epoch_val_loss
 			epochs_no_improve = 0
 			torch.save(model.state_dict(), checkpoint_path)
 		else:
 			epochs_no_improve += 1
 
 		if epochs_no_improve >= patience:
-			print(f"Early stopping triggered after {patience} epochs with no improvement.")
+			print(f"Early stopping triggered after {patience} epochs.")
 			break
 
-	print(f"\nTraining finished. Best validation accuracy: {best_acc:.4f}. Loading best model.")
+		progress_bar.set_postfix({
+			'train_loss': f'{epoch_train_loss:.4f}',
+			'val_loss': f'{epoch_val_loss:.4f}',
+			'val_acc': f'{epoch_val_acc:.4f}',
+			'best_loss': f'{best_loss:.4f}'
+		})
+
+	print(f"\nTraining finished. Best validation loss: {best_loss:.4f}.")
 	if os.path.exists(checkpoint_path):
 		model.load_state_dict(torch.load(checkpoint_path))
 
 	return history
+
 
 # -------------------------
 # Main Execution
@@ -177,7 +194,7 @@ def main():
 	p.add_argument('--optim', type=str, default='layca_sgd', choices=['sgd', 'layca_sgd'])
 	p.add_argument('--rho0', type=float, default=3e-3, help='Initial rotation rate for Layca')
 	p.add_argument('--no-data-augm', action='store_true', help="Disable data augmentation")
-	p.add_argument('--seed', type=int, default=42)
+	p.add_argument('--seed', type=int, default=0)
 	p.add_argument('--data-root', type=str, default='./data', help="Root directory for datasets")
 	p.add_argument('--outdir', type=str, default='./runs_replicated')
 	args = p.parse_args()
